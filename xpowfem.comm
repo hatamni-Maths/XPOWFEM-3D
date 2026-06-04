@@ -1,0 +1,223 @@
+# Généré automatiquement par xpowfem_codeaster_v4.py
+# XPOWFEM — Defect-Correction  alpha=0.5  TOL=1e-06  MAX_ITER=20
+
+import numpy as NP
+
+DEBUT(LANG='FR')
+
+# ── Maillage ────────────────────────────────────────────────────────────
+MESH = LIRE_MAILLAGE(FORMAT='MED', UNITE=20)
+
+MESH = MODI_MAILLAGE(
+    reuse=MESH, MAILLAGE=MESH,
+    ORIE_PEAU=_F(GROUP_MA_PEAU=('INNER', 'TOP', 'OUTER')),
+)
+
+# ── Modèle, matériau, CL ───────────────────────────────────────────────
+MODEL = AFFE_MODELE(
+    MAILLAGE=MESH,
+    AFFE=_F(TOUT='OUI', PHENOMENE='MECANIQUE', MODELISATION='3D'),
+)
+
+STEEL = DEFI_MATERIAU(ELAS=_F(E=210000.0, NU=0.3))
+
+FIELDMAT = AFFE_MATERIAU(MAILLAGE=MESH, AFFE=_F(TOUT='OUI', MATER=STEEL))
+
+# ── Fissure XFEM ────────────────────────────────────────────────────────
+FISSURE = DEFI_FISS_XFEM(
+    MAILLAGE=MESH,
+    TYPE_DISCONTINUITE='FISSURE',
+    DEFI_FISS=_F(
+        FORM_FISS='ELLIPSE',
+        DEMI_GRAND_AXE=40.0,
+        DEMI_PETIT_AXE=40.0,
+        CENTRE=(100.0, 0.0, 100.0),
+        VECT_X=(1.0, 0.0, 0.0),
+        VECT_Y=(0.0, 0.0, 1.0),
+    ),
+)
+
+MODEL_X = MODI_MODELE_XFEM(
+    MODELE_IN=MODEL, FISSURE=FISSURE,
+    DECOUPE_FACETTE='SOUS_ELEMENTS',
+)
+
+FIELDM_X = AFFE_MATERIAU(
+    MAILLAGE=MESH, MODELE=MODEL_X,
+    AFFE=_F(TOUT='OUI', MATER=STEEL),
+)
+
+BC_X = AFFE_CHAR_MECA(
+    MODELE=MODEL_X,
+    DDL_IMPO=_F(GROUP_MA='BASE', DX=0., DY=0., DZ=0.),
+)
+
+LOAD_X = AFFE_CHAR_MECA(
+    MODELE=MODEL_X,
+    PRES_REP=_F(GROUP_MA='INNER',  PRES=10.0),
+    FORCE_FACE=_F(GROUP_MA='TOP',  FZ=50.0),
+)
+
+# ── Champ de poids w = 1 - rho^alpha ────────────────────────────────────
+LTNO = CREA_CHAMP(
+    OPERATION='EXTR', TYPE_CHAM='NOEU_NEUT_R',
+    FISSURE=FISSURE,  NOM_CHAM='LTNO',
+)
+
+ltno_arr = LTNO.toNumpy()
+if ltno_arr.ndim == 2: ltno_arr = ltno_arr[:,0]
+rho_n = NP.maximum(NP.abs(ltno_arr), 1e-6)
+w_n   = 1.0 - rho_n**0.5
+W_NOEU = LTNO.copy()
+W_NOEU.setValues(w_n)
+
+W_ELGA = CREA_CHAMP(
+    OPERATION='DISC', TYPE_CHAM='ELGA_NEUT_R',
+    MODELE=MODEL_X, PROL_ZERO='OUI', CHAM_GD=W_NOEU,
+)
+w_elga = W_ELGA.toNumpy()
+if w_elga.ndim == 2: w_elga = w_elga[:,0]
+
+# ── Factorisation unique de K ────────────────────────────────────────────
+NUMER  = NUME_DDL(MODELE=MODEL_X, METHODE='MULT_FRONT')
+K_ELEM = CALC_MATR_ELEM(
+    OPTION='RIGI_MECA', MODELE=MODEL_X,
+    CHAM_MATER=FIELDM_X, CHARGE=BC_X,
+)
+K_MAT = ASSE_MATRICE(MATR_ELEM=K_ELEM, NUME_DDL=NUMER)
+K_MAT = FACTORISER(reuse=K_MAT, MATR_ASSE=K_MAT)
+DETRUIRE(CONCEPT=_F(NOM=K_ELEM))
+
+F_EXT_E = CALC_VECT_ELEM(OPTION='CHAR_MECA', CHARGE=LOAD_X, CHAM_MATER=FIELDM_X)
+F_EXT   = ASSE_VECTEUR(VECT_ELEM=F_EXT_E, NUME_DDL=NUMER)
+DETRUIRE(CONCEPT=_F(NOM=F_EXT_E))
+
+# ── Itération 0 (XFEM classique) ─────────────────────────────────────────
+RES_0 = MECA_STATIQUE(
+    MODELE=MODEL_X, CHAM_MATER=FIELDM_X,
+    EXCIT=(_F(CHARGE=BC_X), _F(CHARGE=LOAD_X)),
+)
+U_K = CREA_CHAMP(
+    OPERATION='EXTR', TYPE_CHAM='NOEU_DEPL_R',
+    RESULTAT=RES_0, NOM_CHAM='DEPL', NUME_ORDRE=1,
+)
+RES_0 = CALC_CHAMP(reuse=RES_0, RESULTAT=RES_0, CONTRAINTE=('SIEF_ELGA',))
+SIG_K = CREA_CHAMP(
+    OPERATION='EXTR', TYPE_CHAM='ELGA_SIEF_R',
+    RESULTAT=RES_0, NOM_CHAM='SIEF_ELGA', NUME_ORDRE=1,
+)
+DETRUIRE(CONCEPT=_F(NOM=RES_0))
+
+u_k   = U_K.toNumpy().ravel()
+sig_k = SIG_K.toNumpy()
+
+# ── Boucle de point fixe ──────────────────────────────────────────────────
+conv_hist = []
+converged = False
+it        = 0
+THETA_VAL = 1.0
+TOL_VAL   = 1e-06
+MAX_IT    = 20
+
+while (not converged) and (it < MAX_IT):
+    it += 1
+
+    # [B] sigma_corr = theta * w * sigma^k
+    sc_arr = THETA_VAL * w_elga[:,None] * sig_k
+    SIG_C  = SIG_K.copy()
+    SIG_C.setValues(sc_arr)
+
+    # [C] Forces correctrices
+    VC = CALC_VECT_ELEM(
+        OPTION='FORC_NODA', MODELE=MODEL_X,
+        CHAM_MATER=FIELDM_X, SIEF_ELGA=SIG_C,
+    )
+    FC = ASSE_VECTEUR(VECT_ELEM=VC, NUME_DDL=NUMER)
+    DETRUIRE(CONCEPT=_F(NOM=VC))
+
+    # [D] Resolution K u^{k+1} = F_ext + F_corr
+    FT = CREA_CHAMP(
+        OPERATION='ASSE', TYPE_CHAM='NOEU_DEPL_R', NUME_DDL=NUMER,
+        ASSE=(_F(CHAM_GD=F_EXT, COEF_R=1.0), _F(CHAM_GD=FC, COEF_R=1.0)),
+    )
+    DETRUIRE(CONCEPT=_F(NOM=FC))
+
+    U_NEXT = RESOUDRE(MATR=K_MAT, CHAM_NO=FT, CHAM_CINE=_F(CHARGE=BC_X))
+    DETRUIRE(CONCEPT=_F(NOM=FT))
+
+    u_next = U_NEXT.toNumpy().ravel()
+
+    # [E] Convergence
+    err = NP.linalg.norm(u_next - u_k) / (NP.linalg.norm(u_next) + 1e-20)
+    conv_hist.append(float(err))
+    print(f"  Iter {it:2d}  ||du||/||u|| = {err:.3e}")
+
+    if err < TOL_VAL:
+        converged = True
+    else:
+        # [A] Mise a jour sigma^{k+1}
+        RK = CREA_RESU(
+            OPERATION='AFFE', TYPE_RESU='EVOL_ELAS',
+            AFFE=_F(NOM_CHAM='DEPL', CHAM_GD=U_NEXT, INST=float(it)),
+        )
+        RK    = CALC_CHAMP(reuse=RK, RESULTAT=RK, CONTRAINTE=('SIEF_ELGA',))
+        SIG_N = CREA_CHAMP(
+            OPERATION='EXTR', TYPE_CHAM='ELGA_SIEF_R',
+            RESULTAT=RK, NOM_CHAM='SIEF_ELGA', INST=float(it),
+        )
+        DETRUIRE(CONCEPT=(_F(NOM=RK), _F(NOM=SIG_K), _F(NOM=SIG_C)))
+        SIG_K = SIG_N
+        sig_k = SIG_K.toNumpy()
+        u_k   = u_next
+        U_K   = U_NEXT
+
+# ── Résultat final ────────────────────────────────────────────────────────
+RES_F = CREA_RESU(
+    OPERATION='AFFE', TYPE_RESU='EVOL_ELAS',
+    AFFE=_F(NOM_CHAM='DEPL', CHAM_GD=U_NEXT, INST=0.0),
+)
+RES_F = CALC_CHAMP(
+    reuse=RES_F, RESULTAT=RES_F,
+    CONTRAINTE=('SIEF_ELGA', 'SIGM_NOEU'),
+    CRITERES=('SIEQ_ELGA', 'SIEQ_NOEU'),
+)
+
+# ── K_I par intégrale d'interaction ──────────────────────────────────────
+TABLE_G = CALC_G(
+    MODELE=MODEL_X, RESULTAT=RES_F, OPTION='CALC_K_G',
+    THETA=_F(
+        FISSURE=FISSURE, NB_POINT_FOND=10,
+        R_INF_FO=1.0, R_SUP_FO=5.0,
+        NB_COUCHE_INF=2, NB_COUCHE_SUP=6,
+    ),
+    LISSAGE=_F(LISSAGE_THETA='LAGRANGE', LISSAGE_G='LAGRANGE'),
+    INST=0.0,
+)
+IMPR_TABLE(TABLE=TABLE_G)
+
+ki_col = TABLE_G.EXTR_TABLE().values().get('K1', None)
+if ki_col and len(ki_col) >= 5:
+    ki = float(NP.median(NP.array(ki_col)[2:5]))
+    print(f"\n  K_I (contours 3-5) = {ki:.2f} MPa.mm^0.5")
+    print(f"  Ref Tada           = 1118.72  MPa.mm^0.5")
+    print(f"  Erreur             = {abs(ki-1118.72)/1118.72*100:.2f} %")
+
+# ── Export ───────────────────────────────────────────────────────────────
+IMPR_RESU(
+    FORMAT='MED', UNITE=80,
+    RESU=_F(
+        RESULTAT=RES_F,
+        NOM_CHAM=('DEPL', 'SIGM_NOEU', 'SIEQ_NOEU'),
+        INST=0.0,
+    ),
+)
+
+TABLE_CONV = CREA_TABLE(
+    LISTE=(
+        _F(PARA='ITER',   LISTE_I=list(range(1, len(conv_hist)+1))),
+        _F(PARA='RESIDU', LISTE_R=conv_hist),
+    ),
+)
+IMPR_TABLE(TABLE=TABLE_CONV)
+
+FIN()
